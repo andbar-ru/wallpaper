@@ -5,6 +5,7 @@ closest to the specified color accorinding to cli arguments.
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -28,18 +29,17 @@ import (
 	"wallpaper/utils"
 )
 
-const (
-	hDesc = "print this help"
-	dDesc = "directory to take wallpaper from"
-	rDesc = "set random wallpaper"
-	mDesc = "set max number of images to process to avoid continuous running"
+// Флаги и аргумент командной строки
+var (
+	help      bool
+	dir       string
+	random    bool
+	maxImages int
+
+	targetColor *color.NRGBA
 )
 
 var (
-	dir        string
-	checkColor *color.NRGBA
-	maxItems   int
-
 	colorRgx        = regexp.MustCompile(`^#?[0-9a-fA-F]{6}$`)
 	log             = logger.NewConsoleLogger(0)
 	validExtensions = map[string]struct{}{
@@ -67,69 +67,66 @@ func check(err error) {
 	}
 }
 
-func printHelpAndExit(code int) {
-	fmt.Printf("Usage: %s [flags] <color>\n\n", os.Args[0])
-	fmt.Print("Color is given in format 'rrggbb' or '#rrggbb'.\n\n")
-	fmt.Println("Flags:")
-	fmt.Printf("  -h  %s\n", hDesc)
-	fmt.Printf("  -d  %s\n", dDesc)
-	fmt.Printf("  -r  %s\n", rDesc)
-	fmt.Printf("  -m  %s\n", mDesc)
-
-	os.Exit(code)
-}
-
-func parseArgs() {
-	if len(os.Args) == 1 {
-		printHelpAndExit(0)
+func printHelpAndExit(err error) {
+	exitCode := 0
+	if err != nil {
+		fmt.Printf("Error: %v\n\n", err)
+		exitCode = 1
 	}
 
-	h := flag.Bool("h", false, hDesc)
-	r := flag.Bool("r", false, rDesc)
-	flag.StringVar(&dir, "d", "", dDesc)
-	flag.IntVar(&maxItems, "m", 0, mDesc)
+	fmt.Printf("Usage: %s [flags] <color>\n\n", os.Args[0])
+	fmt.Print("Color is given in format 'rrggbb' or '#rrggbb'.\n\n")
+	fmt.Println("Available flags:")
+	flag.PrintDefaults()
+
+	os.Exit(exitCode)
+}
+
+func initFlags() {
+	flag.BoolVar(&help, "help", false, "print this help")
+	flag.StringVar(&dir, "dir", "", "directory to take wallpaper from (required)")
+	flag.BoolVar(&random, "random", false, "set random wallpaper")
+	flag.IntVar(&maxImages, "max-images", 0, "set maximum number of images to process to avoid continuous running")
 
 	flag.Parse()
 
-	if *h {
-		printHelpAndExit(0)
+	if help {
+		printHelpAndExit(nil)
 	}
 	if dir == "" {
-		log.Error("Image directory is not specified.\n")
-		printHelpAndExit(1)
-	}
-	fileInfo, err := os.Stat(dir)
-	check(err)
-	if !fileInfo.IsDir() {
-		log.Error(fmt.Sprintf("%s is not a directory\n", dir))
-		printHelpAndExit(1)
-	}
-	if *r {
-		if flag.Arg(0) != "" {
-			log.Warn("Randomness flag and color are both specified. Randomness flag has higher priority.")
-		}
-		return
+		printHelpAndExit(errors.New("-dir is required"))
 	}
 
-	colorStr := flag.Arg(0)
-	if colorStr == "" {
-		log.Error("Color is not specified.\n")
-		printHelpAndExit(1)
+	if len(flag.Args()) > 0 {
+		colorStr := flag.Arg(0)
+		if !colorRgx.MatchString(colorStr) {
+			printHelpAndExit(errors.New("color argument has wrong format."))
+		}
+		colorStr = strings.TrimPrefix(colorStr, "#")
+		red, err := strconv.ParseUint(colorStr[0:2], 16, 8)
+		check(err)
+		green, err := strconv.ParseUint(colorStr[2:4], 16, 8)
+		check(err)
+		blue, err := strconv.ParseUint(colorStr[4:6], 16, 8)
+		check(err)
+		targetColor = &color.NRGBA{uint8(red), uint8(green), uint8(blue), 0xff}
 	}
-	if !colorRgx.MatchString(colorStr) {
-		log.Error("Color is in wrong format.\n")
-		printHelpAndExit(1)
+
+	if maxImages < 0 {
+		printHelpAndExit(errors.New("-max-images must be >= 0"))
 	}
-	if colorStr[0] == '#' {
-		colorStr = colorStr[1:]
+
+	if targetColor == nil && !random {
+		log.Warn("neither target color nor -random is specified. Set -random")
+		random = true
 	}
-	red, err := strconv.ParseUint(colorStr[0:2], 16, 8)
-	check(err)
-	green, err := strconv.ParseUint(colorStr[2:4], 16, 8)
-	check(err)
-	blue, err := strconv.ParseUint(colorStr[4:6], 16, 8)
-	check(err)
-	checkColor = &color.NRGBA{uint8(red), uint8(green), uint8(blue), 0xff}
+	if random && targetColor != nil {
+		log.Warn("-random and color are both specified. -random has higher priority.")
+	}
+}
+
+func init() {
+	initFlags()
 }
 
 func genImages(paths []string) <-chan Image {
@@ -151,7 +148,9 @@ func genImages(paths []string) <-chan Image {
 				file, err := os.Open(path)
 				check(err)
 				img, _, err := image.Decode(file)
-				check(err)
+				if err != nil {
+					log.Panic(fmt.Errorf("failed to decode image %s: %w", path, err))
+				}
 				file.Close()
 				ch <- Image{Path: path, Image: img}
 			}
@@ -194,7 +193,7 @@ func genDistances(images <-chan Image) <-chan Image {
 		go func() {
 			defer wg.Done()
 			for img := range images {
-				img.Distance = utils.GetColorDistance(&img.AvgColor, checkColor)
+				img.Distance = utils.GetColorDistance(&img.AvgColor, targetColor)
 				ch <- img
 			}
 		}()
@@ -207,13 +206,9 @@ func genDistances(images <-chan Image) <-chan Image {
 }
 
 func main() {
-	parseArgs()
-
 	files := make([]string, 0)
 	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			log.Panic(err)
-		}
+		check(err)
 		ext := strings.ToLower(filepath.Ext(path))
 		if _, ok := validExtensions[ext]; ok {
 			files = append(files, path)
@@ -225,7 +220,7 @@ func main() {
 		os.Exit(0)
 	}
 
-	if checkColor == nil {
+	if random {
 		path := files[rand.Intn(len(files))]
 		log.Info(path)
 		err := utils.SetWallpaper(path)
@@ -233,7 +228,11 @@ func main() {
 		return
 	}
 
-	log.Info(fmt.Sprintf("Searching image closest to the color %q.", utils.Color2hex(checkColor)))
+	if targetColor == nil {
+		log.Panic("targetColor is nil. Don't know what to do")
+	}
+
+	log.Info(fmt.Sprintf("Searching image closest to the color %q.", utils.Color2hex(targetColor)))
 
 	numcpu := runtime.NumCPU()
 	numWorkers["genAvgColors"] = numcpu / 4
@@ -245,11 +244,11 @@ func main() {
 		numWorkers["genImages"] = 1
 	}
 
-	if maxItems > 0 && maxItems < len(files) {
+	if maxImages > 0 && maxImages < len(files) {
 		rand.Shuffle(len(files), func(i, j int) {
 			files[i], files[j] = files[j], files[i]
 		})
-		files = files[:maxItems]
+		files = files[:maxImages]
 	}
 
 	resultPath := ""

@@ -5,7 +5,8 @@ according to command-line arguments.
 package main
 
 import (
-	"crypto/tls"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	netUrl "net/url"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/andbar-ru/average_color"
+	"golang.org/x/net/proxy"
 )
 
 const (
@@ -37,12 +40,14 @@ const (
 	sorting    = "random"
 
 	maxDistance = 500.0
-	userAgent   = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/72.0.3626.122 Safari/537.36"
+	userAgent   = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 
-	hDesc   = "print this help"
-	rDesc   = "true random - download and set random wallpaper without comparing with check color"
-	tDesc   = "threshold - maximum allowed distance between thumb average color and check color. Must be between 0 and 500."
-	lDesc   = "last page to process. In the case of random search this is the number of tryings as next pages can have duplicate thumbs."
+	hDesc         = "print this help"
+	rDesc         = "true random - download and set random wallpaper without comparing with check color"
+	tDesc         = "threshold - maximum allowed distance between thumb average color and check color. Must be between 0 and 500."
+	lDesc         = "last page to process. In the case of random search this is the number of tryings as next pages can have duplicate thumbs."
+	proxyAddrDesc = "address of proxy server. Only SOCKS5 proxy is supported"
+
 	symbols = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
 )
 
@@ -51,10 +56,11 @@ var (
 	checkColor *color.NRGBA
 	threshold  float64
 	lastPage   int
+	proxyAddr  string
 
 	imagesDir  string
 	resolution string
-	client     = newClient()
+	client     *customClient
 	colorRgx   = regexp.MustCompile(`^#?[0-9a-fA-F]{6}$`)
 	// Start page. While distance greater than threshold, go to the next page.
 	page          = 1
@@ -68,12 +74,34 @@ type customClient struct {
 	referer string
 }
 
-func newClient() *customClient {
-	// There is self-signed sertificate in Kronshtadt Technologies.
-	tlsConfig := &tls.Config{InsecureSkipVerify: true}
-	transport := &http.Transport{TLSClientConfig: tlsConfig}
-	client := &customClient{client: &http.Client{Transport: transport}}
-	return client
+func newClient() (*customClient, error) {
+	innerClient := &http.Client{
+		Timeout: time.Minute,
+	}
+
+	if proxyAddr != "" {
+		dialer, err := proxy.SOCKS5("tcp", proxyAddr, nil, proxy.Direct)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create SOCKS5 dialer: %w", err)
+		}
+
+		contextDialer, ok := dialer.(proxy.ContextDialer)
+		if !ok {
+			return nil, errors.New("Proxy dialer does not implement proxy.ContextDialer")
+		}
+
+		innerClient.Transport = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return contextDialer.DialContext(ctx, network, addr)
+			},
+		}
+	}
+
+	client := &customClient{
+		client: innerClient,
+	}
+
+	return client, nil
 }
 
 func (client *customClient) get(url string) *http.Response {
@@ -115,12 +143,12 @@ func (client *customClient) get(url string) *http.Response {
 
 // getSeed returns random strings which will be used as a seed.
 func getSeed() string {
-	var s string
+	var s strings.Builder
 	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	for i := 0; i < 16; i++ {
-		s += string(symbols[random.Intn(len(symbols))])
+	for range 16 {
+		s.WriteByte(symbols[random.Intn(len(symbols))])
 	}
-	return netUrl.QueryEscape(s)
+	return netUrl.QueryEscape(s.String())
 }
 
 func check(err error) {
@@ -137,6 +165,7 @@ func printHelpAndExit(code int) {
 	fmt.Printf("  -r  %s\n", rDesc)
 	fmt.Printf("  -t float  %s\n", tDesc)
 	fmt.Printf("  -l int  %s\n", lDesc)
+	fmt.Printf("  -p string  %s\n", proxyAddrDesc)
 
 	os.Exit(code)
 }
@@ -150,6 +179,7 @@ func parseArgs() {
 	r := flag.Bool("r", false, rDesc)
 	flag.Float64Var(&threshold, "t", maxDistance, tDesc)
 	flag.IntVar(&lastPage, "l", 0, lDesc)
+	flag.StringVar(&proxyAddr, "p", "", proxyAddrDesc)
 
 	flag.Parse()
 
@@ -186,6 +216,12 @@ func parseArgs() {
 	blue, err := strconv.ParseUint(colorStr[4:6], 16, 8)
 	check(err)
 	checkColor = &color.NRGBA{uint8(red), uint8(green), uint8(blue), 0xff}
+}
+
+func setClient() {
+	var err error
+	client, err = newClient()
+	check(err)
 }
 
 // setResolution finds out screen resolution and sets variable.
@@ -289,6 +325,7 @@ func downloadImage(src string) string {
 func main() {
 	parseArgs()
 
+	setClient()
 	setResolution()
 	setImagesDir()
 
